@@ -13,6 +13,7 @@ Usage:
   python bobbler.py --dry-run                   # preview without submitting
   python bobbler.py --save-creds               # save credentials to ~/.bobbler.cfg
   python bobbler.py --keep                      # do not delete log file after submitting
+  python bobbler.py --fix --wrong-tz 0 --tz 8  # fix wrongly submitted scrobbles
 """
 
 import argparse
@@ -25,8 +26,10 @@ import os
 import platform
 import string
 import sys
+import time
 import urllib.parse
 import urllib.request
+import urllib.error
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from datetime import datetime, timezone
@@ -58,7 +61,7 @@ def find_external_drives() -> list[Path]:
         volumes = Path("/Volumes")
         if volumes.exists():
             roots = [p for p in volumes.iterdir() if p.is_dir() and p.name != "Macintosh HD"]
-    else:  # Linux
+    else:
         username = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
         patterns = ["/media/*/*", f"/media/{username}/*", "/run/media/*/*", f"/run/media/{username}/*", "/mnt/*"]
         seen = set()
@@ -101,7 +104,7 @@ def resolve_log(args) -> Path:
         print(f"No .scrobbler.log found on: {', '.join(str(d) for d in drives)}")
     else:
         print("No external drives detected.")
-    print(f"Use -p <path> to specify the file manually.")
+    print("Use -p <path> to specify the file manually.")
     sys.exit(1)
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -119,6 +122,26 @@ def ts_to_str(ts: int) -> str:
 
 def fmt_dur(s: int) -> str:
     return f"{s//60}:{s%60:02d}"
+
+def post_lfm(params: dict) -> dict:
+    params["api_sig"] = build_sig(params, LFM_API_SECRET)
+    params["format"]  = "json"
+    body = urllib.parse.urlencode(params).encode("utf-8")
+    req  = urllib.request.Request(
+        LFM_API_URL, data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "User-Agent": "bobbler/1.0"},
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        try:
+            return json.loads(body)
+        except Exception:
+            raise RuntimeError(f"HTTP {e.code}: {body}")
 
 # ── Config ────────────────────────────────────────────────────────────────────
 def load_config() -> configparser.ConfigParser:
@@ -199,39 +222,34 @@ def build_chains(rows: list[dict]) -> list[dict]:
 
     visited = set()
     run_counter = 0
-    sorted_rows = sorted(rows, key=lambda x: x["ts"])
-
-    for anchor in sorted_rows:
+    for anchor in sorted(rows, key=lambda r: r["ts"]):
         if id(anchor) in visited: continue
-        
-        prev_k = (anchor["artist"], anchor["album"], anchor["num"] - 1)
-        has_pred = any(id(p) not in visited and abs(p["ts"] + p["dur"] - anchor["ts"]) <= RUN_DELTA for p in by_key.get(prev_k, []))
+        prev_key = (anchor["artist"], anchor["album"], anchor["num"] - 1)
+        has_pred = any(
+            id(p) not in visited and abs(p["ts"] + p["dur"] - anchor["ts"]) <= RUN_DELTA
+            for p in by_key.get(prev_key, [])
+        )
         if has_pred: continue
-
         chain = [anchor]
         visited.add(id(anchor))
         cur = anchor
-
         while True:
-            next_k = (cur["artist"], cur["album"], cur["num"] + 1)
-            candidates = by_key.get(next_k, [])
-            expected = cur["ts"] + cur["dur"]
-            best, best_delta = None, float('inf')
-            for c in candidates:
+            next_key = (cur["artist"], cur["album"], cur["num"] + 1)
+            best, best_d = None, float("inf")
+            for c in by_key.get(next_key, []):
                 if id(c) in visited: continue
-                d = abs(c["ts"] - expected)
-                if d <= RUN_DELTA and d < best_delta:
-                    best, best_delta = c, d
+                d = abs(c["ts"] - (cur["ts"] + cur["dur"]))
+                if d <= RUN_DELTA and d < best_d:
+                    best, best_d = c, d
             if not best: break
             visited.add(id(best))
             chain.append(best)
             cur = best
-
         if len(chain) > 1:
             for r in chain: r["run_id"] = run_counter
             run_counter += 1
 
-    by_ts = sorted(rows, key=lambda x: x["ts"])
+    by_ts = sorted(rows, key=lambda r: r["ts"])
     for i in range(len(by_ts) - 1):
         if by_ts[i]["ts"] + by_ts[i]["dur"] > by_ts[i+1]["ts"]:
             by_ts[i]["overlap"] = True
@@ -242,55 +260,217 @@ def build_chains(rows: list[dict]) -> list[dict]:
 def eligible(rows: list[dict]) -> list[dict]:
     return [r for r in rows if not r["bad_date"] and r["rating"] != "S"]
 
-# ── Last.fm Auth & Submit ──────────────────────────────────────────────────────
+# ── Last.fm Auth & Submit ─────────────────────────────────────────────────────
 def lfm_get_session(creds: dict) -> str:
-    params = {"method": "auth.getMobileSession", "api_key": creds["api_key"], "username": creds["username"], "password": creds["password"]}
-    params["api_sig"] = build_sig(params, creds["api_secret"])
-    params["format"] = "json"
-    body = urllib.parse.urlencode(params).encode("utf-8")
-    req = urllib.request.Request(LFM_API_URL, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
-    with urllib.request.urlopen(req) as resp:
-        data = json.loads(resp.read())
-    if "error" in data: raise RuntimeError(f"Auth error {data['error']}: {data['message']}")
+    data = post_lfm({
+        "method":   "auth.getMobileSession",
+        "api_key":  creds["api_key"],
+        "username": creds["username"],
+        "password": creds["password"],
+    })
+    if "error" in data:
+        raise RuntimeError(f"Error {data['error']}: {data['message']}")
     return data["session"]["key"]
+
+IGNORED_CODES = {
+    "1": "Artist filtered", "2": "Track filtered",
+    "3": "Timestamp too old (>2 weeks)", "4": "Timestamp too new",
+    "5": "Daily scrobble limit exceeded",
+}
 
 def lfm_submit_batch(batch: list[dict], creds: dict, sk: str, tz: int) -> tuple[int, int, list[str]]:
     params = {"method": "track.scrobble", "api_key": creds["api_key"], "sk": sk}
     for j, r in enumerate(batch):
-        params[f"artist[{j}]"] = r["artist"]
-        params[f"track[{j}]"] = r["track"]
-        params[f"album[{j}]"] = r["album"]
+        params[f"artist[{j}]"]    = r["artist"]
+        params[f"track[{j}]"]     = r["track"]
+        params[f"album[{j}]"]     = r["album"]
         params[f"timestamp[{j}]"] = r["ts"] - tz * 3600
-        params[f"duration[{j}]"] = r["dur"]
-    params["api_sig"] = build_sig(params, creds["api_secret"])
-    params["format"] = "json"
-    body = urllib.parse.urlencode(params).encode("utf-8")
-    req = urllib.request.Request(LFM_API_URL, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
-    with urllib.request.urlopen(req) as resp:
-        data = json.loads(resp.read())
-    if "error" in data: return 0, len(batch), [f"  API Error {data['error']}: {data['message']}"]
-    attr = data.get("scrobbles", {}).get("@attr", {})
+        params[f"duration[{j}]"]  = r["dur"]
+    data = post_lfm(params)
+    if "error" in data:
+        return 0, len(batch), [f"API Error {data['error']}: {data['message']}"]
+    attr     = data.get("scrobbles", {}).get("@attr", {})
     accepted = int(attr.get("accepted", 0))
-    ignored = int(attr.get("ignored", 0))
-    errors = []
+    ignored  = int(attr.get("ignored",  0))
+    errors   = []
     sl = data.get("scrobbles", {}).get("scrobble", [])
     if isinstance(sl, dict): sl = [sl]
     for s in sl:
         code = str(s.get("ignoredMessage", {}).get("code", "0"))
         if code != "0":
-            errors.append(f"  {s.get('artist',{}).get('#text','?')} — {s.get('track',{}).get('#text','?')}: Ignored (code {code})")
+            errors.append(f"  {s.get('artist',{}).get('#text','?')} — {s.get('track',{}).get('#text','?')}: {IGNORED_CODES.get(code, f'Ignored (code {code})')}")
     return accepted, ignored, errors
 
+# ── Fix: delete wrongly-submitted scrobbles and resubmit ─────────────────────
+def lfm_fetch_recent(username: str, sk: str, from_ts: int, to_ts: int) -> list[dict]:
+    """Fetch all scrobbles from Last.fm between from_ts and to_ts."""
+    results = []
+    page    = 1
+    while True:
+        data = post_lfm({
+            "method":   "user.getRecentTracks",
+            "api_key":  LFM_API_KEY,
+            "sk":       sk,
+            "user":     username,
+            "from":     from_ts,
+            "to":       to_ts,
+            "limit":    200,
+            "page":     page,
+        })
+        if "error" in data:
+            raise RuntimeError(f"Error {data['error']}: {data['message']}")
+        tracks     = data.get("recenttracks", {}).get("track", [])
+        if isinstance(tracks, dict): tracks = [tracks]
+        attr       = data.get("recenttracks", {}).get("@attr", {})
+        total_pages = int(attr.get("totalPages", 1))
+        for t in tracks:
+            # Skip "now playing" entries
+            if t.get("@attr", {}).get("nowplaying"): continue
+            ts_str = t.get("date", {}).get("uts")
+            if not ts_str: continue
+            results.append({
+                "artist": t.get("artist", {}).get("#text", ""),
+                "track":  t.get("name", ""),
+                "album":  t.get("album", {}).get("#text", ""),
+                "ts":     int(ts_str),
+            })
+        if page >= total_pages: break
+        page += 1
+        time.sleep(0.25)  # be polite to the API
+    return results
+
+def lfm_delete_scrobble(artist: str, track: str, ts: int, sk: str) -> bool:
+    data = post_lfm({
+        "method":   "library.removeScrobble",
+        "api_key":  LFM_API_KEY,
+        "sk":       sk,
+        "artist":   artist,
+        "track":    track,
+        "timestamp": ts,
+    })
+    return "error" not in data
+
+def do_fix(rows: list[dict], creds: dict, sk: str, wrong_tz: int, correct_tz: int):
+    """
+    Find and delete scrobbles that were submitted with wrong_tz,
+    then resubmit them with correct_tz.
+    """
+    el = eligible(rows)
+    if not el:
+        print("No eligible scrobbles in log.")
+        return
+
+    # Calculate the wrong timestamps (what was actually submitted to Last.fm)
+    wrong_entries = [{"artist": r["artist"], "track": r["track"], "album": r["album"],
+                      "dur": r["dur"], "ts": r["ts"], "wrong_ts": r["ts"] - wrong_tz * 3600}
+                     for r in el]
+
+    from_ts = min(e["wrong_ts"] for e in wrong_entries) - 60
+    to_ts   = max(e["wrong_ts"] for e in wrong_entries) + 60
+
+    print(f"\nFetching your Last.fm scrobbles between:")
+    print(f"  {ts_to_str(from_ts)} UTC")
+    print(f"  {ts_to_str(to_ts)} UTC")
+
+    try:
+        lfm_scrobbles = lfm_fetch_recent(creds["username"], sk, from_ts, to_ts)
+    except Exception as e:
+        print(f"Failed to fetch scrobbles: {e}")
+        return
+
+    print(f"  Found {len(lfm_scrobbles)} scrobbles on Last.fm in that range.")
+
+    # Match: artist+track must match AND timestamp must be within 30s of wrong_ts
+    to_delete = []
+    for entry in wrong_entries:
+        for lfm in lfm_scrobbles:
+            if (lfm["artist"].lower() == entry["artist"].lower() and
+                lfm["track"].lower()  == entry["track"].lower() and
+                abs(lfm["ts"] - entry["wrong_ts"]) <= 30):
+                to_delete.append({"artist": lfm["artist"], "track": lfm["track"],
+                                   "album": lfm["album"], "ts": lfm["ts"],
+                                   "correct_ts": entry["ts"] - correct_tz * 3600,
+                                   "dur": entry["dur"]})
+                break
+
+    if not to_delete:
+        print("\nNo matching scrobbles found on Last.fm. They may have already been removed,")
+        print("or the wrong-tz value doesn't match what was submitted.")
+        return
+
+    print(f"\n  {len(to_delete)} matching scrobbles found to fix.")
+    print(f"  Wrong  tz: UTC{wrong_tz:+d}  →  submitted as: {ts_to_str(to_delete[0]['ts'])} UTC")
+    print(f"  Correct tz: UTC{correct_tz:+d}  →  will submit as: {ts_to_str(to_delete[0]['correct_ts'])} UTC")
+    print()
+
+    # Show sample
+    print("  Sample (first 5):")
+    for e in to_delete[:5]:
+        print(f"    {e['artist'][:25]:<25} {e['track'][:30]:<30} {ts_to_str(e['ts'])} → {ts_to_str(e['correct_ts'])}")
+    if len(to_delete) > 5:
+        print(f"    … and {len(to_delete)-5} more")
+    print()
+
+    try:
+        confirm = input(f"Delete {len(to_delete)} scrobbles from Last.fm and resubmit with correct timestamps? [y/N] ").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.")
+        return
+    if confirm != "y":
+        print("Cancelled.")
+        return
+
+    # Delete
+    print("\nDeleting…")
+    deleted, failed = 0, 0
+    for i, e in enumerate(to_delete):
+        ok = lfm_delete_scrobble(e["artist"], e["track"], e["ts"], sk)
+        if ok: deleted += 1
+        else:  failed  += 1
+        print(f"\r  [{deleted+failed}/{len(to_delete)}] deleted={deleted} failed={failed}", end="", flush=True)
+        time.sleep(0.1)
+    print()
+
+    if deleted == 0:
+        print("No scrobbles were deleted. The fix may require Last.fm account permission.")
+        print("Check that your account has the 'library.removeScrobble' permission enabled.")
+        return
+
+    print(f"\n  Deleted {deleted} scrobbles.")
+
+    # Resubmit with correct timestamps
+    print("Resubmitting with correct timestamps…")
+    # Build fake rows with already-adjusted timestamps for submission (tz=0 since we pre-adjust)
+    resubmit_rows = [{"artist": e["artist"], "track": e["track"], "album": e["album"],
+                      "ts": e["correct_ts"], "dur": e["dur"]} for e in to_delete]
+
+    ok, fail, all_errors = 0, 0, []
+    BATCH = 50
+    for i in range(0, len(resubmit_rows), BATCH):
+        batch = resubmit_rows[i:i+BATCH]
+        try:
+            a, f, errs = lfm_submit_batch(batch, creds, sk, tz=0)  # already adjusted
+            ok += a; fail += f; all_errors.extend(errs)
+        except Exception as ex:
+            fail += len(batch)
+            all_errors.append(f"Batch failed: {ex}")
+        print(f"\r  [{min(i+BATCH, len(resubmit_rows))}/{len(resubmit_rows)}] submitted", end="", flush=True)
+        time.sleep(0.1)
+    print()
+    print(f"\n{ok} resubmitted, {fail} failed.")
+    if all_errors:
+        print("Issues:")
+        for e in all_errors[:10]: print(f"  {e}")
+
+# ── Preview ───────────────────────────────────────────────────────────────────
 def print_preview(rows: list[dict], tz: int, limit: int = 10):
     el = eligible(rows)
     if not el:
         print("No eligible scrobbles.")
         return
-
     print(f"\n{'─'*84}")
     print(f"  {'ARTIST':<26} {'TRACK':<28} {'STORED (UTC)':<22} {'SUBMITTED AS (UTC)'}")
     print(f"{'─'*84}")
-
     show = (el[:limit//2] + [None] + el[-(limit//2):]) if len(el) > limit else el
     for r in show:
         if r is None:
@@ -300,7 +480,6 @@ def print_preview(rows: list[dict], tz: int, limit: int = 10):
         submitted = ts_to_str(r["ts"] - tz * 3600)
         diff      = f" (−{tz}h)" if tz > 0 else (f" (+{abs(tz)}h)" if tz < 0 else "")
         print(f"  {r['artist'][:25]:<26} {r['track'][:27]:<28} {stored}  {submitted}{diff if tz else ''}")
-
     print(f"{'─'*84}")
     bad  = sum(1 for r in rows if r["bad_date"])
     skip = sum(1 for r in rows if r["rating"] == "S")
@@ -309,7 +488,8 @@ def print_preview(rows: list[dict], tz: int, limit: int = 10):
         print(f"  TZ adjustment: UTC{tz:+d} → timestamps shifted by {-tz:+d}h before submit")
     print()
 
-# ── Resource path ────────────────────────────────────────────────────────────
+# ── GUI ───────────────────────────────────────────────────────────────────────
+# ── Native GUI Application ────────────────────────────────────────────────────
 def get_editor_path() -> Path:
     try:
         from importlib.resources import files
@@ -325,170 +505,123 @@ def get_editor_path() -> Path:
     except Exception:
         return Path(__file__).parent / "bobbler_editor.html"
 
-# ── Native GUI Application ────────────────────────────────────────────────────
 class ScrobbleApp(tk.Tk):
     def __init__(self, rows: list[dict], creds: dict, initial_tz: int, log_path: Path, keep_log: bool):
         super().__init__()
-        self.title(f"Scrobble Log Editor - {log_path.name}")
-        self.geometry("1100x700")
-        self.rows = rows
-        self.creds = creds
+        self.rows     = rows
+        self.creds    = creds
         self.log_path = log_path
-        self.sort_col = "idx"
-        self.sort_dir = False
-        
-        self.style = ttk.Style(self)
-        self.style.theme_use('clam')
-        self.style.configure("Treeview", rowheight=25)
-        
-        # Color mapping for runs
-        self.run_colors = ["#f3e8ff", "#e0f2fe", "#dcfce7", "#ffedd5", "#fce7f3", "#fef9c3"]
-        self.tag_colors = {
-            "bad_date": "#fee2e2", "overlap": "#fef3c7", "edited": "#f0fdf4"
-        }
-
+        self.title(f"Bobbler — {log_path.name}")
+        self.geometry("1100x650")
         self.build_ui(initial_tz, keep_log)
-        self.refresh_table()
 
     def build_ui(self, initial_tz, keep_log):
-        # Top Toolbar
-        top_frame = tk.Frame(self, padx=10, pady=10)
-        top_frame.pack(fill=tk.X)
-        
-        self.lbl_stats = tk.Label(top_frame, font=("Helvetica", 10))
-        self.lbl_stats.pack(side=tk.LEFT)
-        
-        tk.Label(top_frame, text="Search:").pack(side=tk.LEFT, padx=(20, 5))
-        self.search_var = tk.StringVar()
-        self.search_var.trace_add("write", lambda *args: self.refresh_table())
-        tk.Entry(top_frame, textvariable=self.search_var, width=30).pack(side=tk.LEFT)
+        # Toolbar
+        top = tk.Frame(self, pady=5)
+        top.pack(fill=tk.X, padx=10)
+        tk.Button(top, text="Edit Selected", command=self.edit_single).pack(side=tk.LEFT, padx=3)
+        tk.Button(top, text="Delete Selected", command=self.delete_selected, fg="red").pack(side=tk.LEFT, padx=3)
+        tk.Button(top, text="Batch Chain…", command=self.batch_chain).pack(side=tk.LEFT, padx=3)
+        tk.Button(top, text="Save .log", command=self.save_log).pack(side=tk.LEFT, padx=3)
 
-        # Batch Toolbar
-        self.batch_frame = tk.Frame(self, bg="#f8fafc", padx=10, pady=5)
-        
-        tk.Button(self.batch_frame, text="⏱ Consecutive Plays...", command=self.batch_chain).pack(side=tk.LEFT, padx=5)
-        tk.Button(self.batch_frame, text="🗑 Delete Selected", command=self.batch_delete, fg="red").pack(side=tk.LEFT, padx=5)
+        # Stats
+        self.lbl_stats = tk.Label(top, text="", fg="#6b7280")
+        self.lbl_stats.pack(side=tk.LEFT, padx=10)
 
-        # Treeview Setup
-        tree_frame = tk.Frame(self, padx=10)
-        tree_frame.pack(fill=tk.BOTH, expand=True)
-        
-        scroll_y = ttk.Scrollbar(tree_frame)
-        scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
-        
-        cols = ("idx", "artist", "album", "track", "num", "ts", "local", "dur", "rtg", "flags")
-        self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings", yscrollcommand=scroll_y.set, selectmode="extended")
-        scroll_y.config(command=self.tree.yview)
-        
-        headers = [("#", 40), ("Artist", 180), ("Album", 180), ("Track", 180), ("T#", 40), 
-                   ("UTC", 140), ("Local", 140), ("Dur", 60), ("Rtg", 40), ("Flags", 80)]
-        for col, (name, width) in zip(cols, headers):
-            self.tree.heading(col, text=name, command=lambda c=col: self.sort_table(c))
-            self.tree.column(col, width=width, anchor=tk.W if col in ("artist", "album", "track") else tk.CENTER)
-            
-        self.tree.pack(fill=tk.BOTH, expand=True)
-        self.tree.bind("<Double-1>", lambda e: self.edit_single())
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_batch_toolbar())
+        # Table
+        cols = ("idx", "artist", "album", "track", "num", "utc", "local", "dur", "rating", "flags")
+        self.tree = ttk.Treeview(self, columns=cols, show="headings", selectmode="extended")
+        headers = {"idx":"#","artist":"Artist","album":"Album","track":"Track","num":"T#",
+                   "utc":"UTC","local":"Local","dur":"Dur","rating":"Rtg","flags":"Flags"}
+        widths  = {"idx":40,"artist":160,"album":160,"track":200,"num":40,
+                   "utc":150,"local":150,"dur":55,"rating":40,"flags":120}
+        for c in cols:
+            self.tree.heading(c, text=headers[c])
+            self.tree.column(c, width=widths[c], anchor="w")
+        self.tree.tag_configure("bad",     background="#3b1111")
+        self.tree.tag_configure("overlap", background="#3b2e00")
+        self.tree.tag_configure("edited",  background="#0f2b1a")
 
-        # Configure tags
-        for tag, color in self.tag_colors.items():
-            self.tree.tag_configure(tag, background=color)
-        for i, color in enumerate(self.run_colors):
-            self.tree.tag_configure(f"run_{i}", background=color)
+        vsb = ttk.Scrollbar(self, orient="vertical",   command=self.tree.yview)
+        hsb = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.tree.pack(fill=tk.BOTH, expand=True, padx=10)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        hsb.pack(side=tk.BOTTOM, fill=tk.X)
 
-        # Bottom Bar
-        bottom = tk.Frame(self, padx=10, pady=10, bg="#1e293b")
-        bottom.pack(fill=tk.X)
-        
-        tk.Label(bottom, text="Log TZ Offset:", bg="#1e293b", fg="white").pack(side=tk.LEFT)
+        # Bottom bar
+        bottom = tk.Frame(self, pady=8)
+        bottom.pack(fill=tk.X, padx=10)
+        tk.Label(bottom, text="TZ offset:").pack(side=tk.LEFT)
         self.tz_var = tk.IntVar(value=initial_tz)
         ttk.Combobox(bottom, textvariable=self.tz_var, values=list(range(-12, 15)), width=4, state="readonly").pack(side=tk.LEFT, padx=5)
         self.tz_var.trace_add("write", lambda *args: self.refresh_table())
-        
-        tk.Button(bottom, text="⬆ Submit to Last.fm", command=self.submit_lfm, bg="#c084fc", fg="white").pack(side=tk.RIGHT, padx=10)
-        tk.Button(bottom, text="💾 Save .log", command=self.save_log).pack(side=tk.RIGHT, padx=5)
-        
         self.keep_var = tk.BooleanVar(value=keep_log)
-        tk.Checkbutton(bottom, text="Keep .log file", variable=self.keep_var, bg="#1e293b", fg="white", selectcolor="#1e293b").pack(side=tk.RIGHT, padx=10)
+        tk.Checkbutton(bottom, text="Keep log file after submit", variable=self.keep_var).pack(side=tk.LEFT, padx=10)
+        tk.Button(bottom, text="⬆ Submit to Last.fm", command=self.submit_lfm, bg="#c084fc", fg="white").pack(side=tk.RIGHT, padx=10)
 
-    def sort_table(self, col):
-        if self.sort_col == col:
-            self.sort_dir = not self.sort_dir
-        else:
-            self.sort_col = col
-            self.sort_dir = False
         self.refresh_table()
 
     def refresh_table(self):
-        for i in self.tree.get_children(): self.tree.delete(i)
-        
-        q = self.search_var.get().lower()
-        display = []
-        for r in self.rows:
-            if not q or any(q in str(r[k]).lower() for k in ("artist", "album", "track")):
-                display.append(r)
-                
-        def get_sort_val(r):
-            v = r.get(self.sort_col, r.get("original_ts"))
-            return v.lower() if isinstance(v, str) else (v or 0)
-            
-        display.sort(key=get_sort_val, reverse=self.sort_dir)
-        
+        self.tree.delete(*self.tree.get_children())
         tz_off = self.tz_var.get()
-        bad, ovl, runs = 0, 0, set()
-        
-        for r in display:
-            if r["bad_date"]: bad += 1
-            if r["overlap"]: ovl += 1
-            if r["run_id"] is not None: runs.add(r["run_id"])
-            
+        bad, ovl = 0, 0
+        runs = set(r["run_id"] for r in self.rows if r["run_id"] is not None)
+        for r in sorted(self.rows, key=lambda x: x["ts"]):
             flags = []
+            if r["bad_date"]:  flags.append("BAD DATE"); bad += 1
+            if r["overlap"]:   flags.append("OVERLAP");  ovl += 1
+            if r["run_id"] is not None: flags.append(f"RUN {r['run_id']}")
             tags = ()
-            if r["bad_date"]: flags.append("BAD"); tags = ("bad_date",)
-            elif r["overlap"]: flags.append("OVL"); tags = ("overlap",)
-            elif r["run_id"] is not None: flags.append("RUN"); tags = (f"run_{r['run_id'] % len(self.run_colors)}",)
-            if r["edited"]: tags = ("edited",)
-
+            if r["bad_date"]:  tags = ("bad",)
+            elif r["overlap"]: tags = ("overlap",)
+            elif r["edited"]:  tags = ("edited",)
             self.tree.insert("", "end", iid=str(r["file_idx"]), values=(
                 r["file_idx"]+1, r["artist"], r["album"], r["track"], r["num"],
                 ts_to_str(r["ts"]), ts_to_str(r["ts"] + tz_off * 3600), fmt_dur(r["dur"]), r["rating"], ", ".join(flags)
             ), tags=tags)
-
         self.lbl_stats.config(text=f"{len(self.rows)} tracks | {bad} bad dates | {ovl} overlaps | {len(runs)} album runs")
         self.update_batch_toolbar()
 
     def update_batch_toolbar(self):
-        if self.tree.selection():
-            self.batch_frame.pack(fill=tk.X, before=self.tree.master)
-        else:
-            self.batch_frame.pack_forget()
+        pass
 
-    def get_selected_rows(self):
-        return [next(r for r in self.rows if str(r["file_idx"]) == iid) for iid in self.tree.selection()]
-
-    def batch_delete(self):
-        sel = self.get_selected_rows()
-        if messagebox.askyesno("Confirm Delete", f"Delete {len(sel)} entries?"):
-            self.rows = [r for r in self.rows if r not in sel]
-            self.rows = build_chains(self.rows)
-            self.refresh_table()
+    def delete_selected(self):
+        sel = self.tree.selection()
+        if not sel: return
+        if not messagebox.askyesno("Confirm", f"Delete {len(sel)} selected entr{'y' if len(sel)==1 else 'ies'}?"):
+            return
+        idxs = {int(s) for s in sel}
+        self.rows = [r for r in self.rows if r["file_idx"] not in idxs]
+        self.rows = build_chains(self.rows)
+        self.refresh_table()
 
     def batch_chain(self):
-        sel = self.get_selected_rows()
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Batch Chain", "Select at least 2 entries first.")
+            return
+        selected_rows = [r for r in self.rows if str(r["file_idx"]) in sel]
+        if len(selected_rows) < 2:
+            messagebox.showinfo("Batch Chain", "Select at least 2 entries.")
+            return
+
         top = tk.Toplevel(self)
         top.title("Consecutive Plays")
-        top.geometry("450x250")
+        top.geometry("420x320")
         top.grab_set()
 
-        tk.Label(top, text=f"Chain timestamps for {len(sel)} tracks:", font=("", 10, "bold")).pack(pady=10)
-        tk.Label(top, text="Start Datetime (YYYY-MM-DD HH:MM:SS UTC):").pack()
+        tk.Label(top, text=f"Chain {len(selected_rows)} entries from a start time.", pady=10).pack()
+        tk.Label(top, text="Start time (YYYY-MM-DD HH:MM:SS UTC):").pack()
         e_time = tk.Entry(top, width=30)
         e_time.pack(pady=5)
-        
-        tk.Label(top, text="Order by:").pack()
+
+        tk.Label(top, text="Order by:").pack(pady=(10,0))
         order_var = tk.StringVar(value="fileline")
-        tk.Radiobutton(top, text="File Order", variable=order_var, value="fileline").pack()
-        tk.Radiobutton(top, text="Track Number", variable=order_var, value="tracknum").pack()
+        for val, lbl in [("fileline","File order (iPod play order)"),
+                         ("tracknum","Track number"),
+                         ("selected","Selection order")]:
+            tk.Radiobutton(top, text=lbl, variable=order_var, value=val).pack(anchor="w", padx=30)
 
         def apply():
             try:
@@ -497,13 +630,11 @@ class ScrobbleApp(tk.Tk):
             except:
                 messagebox.showerror("Error", "Invalid time format.", parent=top)
                 return
-
-            ordered = sorted(sel, key=lambda x: x["num"] if order_var.get() == "tracknum" else x["file_idx"])
+            ordered = sorted(selected_rows, key=lambda x: x["num"] if order_var.get() == "tracknum" else x["file_idx"])
             for r in ordered:
                 r["ts"] = cursor
                 r["edited"] = True
                 cursor += r["dur"]
-
             self.rows = build_chains(self.rows)
             self.refresh_table()
             top.destroy()
@@ -545,7 +676,6 @@ class ScrobbleApp(tk.Tk):
             except:
                 messagebox.showerror("Error", "Invalid time format.", parent=top)
                 return
-
             if chain_var.get():
                 cursor = new_ts
                 for cr in sorted(chain_rows, key=lambda x: x["num"]):
@@ -556,7 +686,6 @@ class ScrobbleApp(tk.Tk):
                 r["ts"] = new_ts
                 r["artist"], r["album"], r["track"] = entries["artist"].get(), entries["album"].get(), entries["track"].get()
                 r["edited"] = True
-
             self.rows = build_chains(self.rows)
             self.refresh_table()
             top.destroy()
@@ -577,11 +706,9 @@ class ScrobbleApp(tk.Tk):
         if not el:
             messagebox.showinfo("Nothing to submit", "No eligible scrobbles. Fix bad dates first.")
             return
-        
         tz_off = self.tz_var.get()
         if not messagebox.askyesno("Confirm Submit", f"Submit {len(el)} scrobbles to Last.fm as {self.creds['username']}?\n\nTimezone offset applied before submit: UTC{'+' if tz_off>0 else ''}{tz_off}"):
             return
-
         prog = tk.Toplevel(self)
         prog.title("Submitting...")
         prog.geometry("300x100")
@@ -589,10 +716,8 @@ class ScrobbleApp(tk.Tk):
         lbl = tk.Label(prog, text="Authenticating...", pady=20)
         lbl.pack()
         self.update()
-
         try: sk = lfm_get_session(self.creds)
         except Exception as e: prog.destroy(); messagebox.showerror("Auth Failed", str(e)); return
-
         BATCH, ok, fail, errs = 50, 0, 0, []
         for i in range(0, len(el), BATCH):
             lbl.config(text=f"Submitting {min(i+BATCH, len(el))}/{len(el)}...")
@@ -604,31 +729,33 @@ class ScrobbleApp(tk.Tk):
             except Exception as ex:
                 fail += len(batch)
                 errs.append(f"Batch failed: {ex}")
-
         prog.destroy()
         res = f"{ok} accepted, {fail} rejected."
         if errs: res += "\n\nIssues:\n" + "\n".join(errs[:10]) + (f"\n...and {len(errs)-10} more." if len(errs)>10 else "")
-        
+
         if ok > 0 and not self.keep_var.get():
-            try:
-                os.remove(self.log_path)
-                res += f"\n\nDeleted {self.log_path.name}."
-            except OSError as e:
-                res += f"\n\nCould not delete {self.log_path.name}: {e}"
-                
+            if messagebox.askyesno("Delete Log?", f"Successfully submitted {ok} scrobbles.\n\nDelete {self.log_path.name} from the iPod?"):
+                try:
+                    os.remove(self.log_path)
+                    res += f"\n\nDeleted {self.log_path.name}."
+                except OSError as e:
+                    res += f"\n\nCould not delete {self.log_path.name}: {e}"
+
         messagebox.showinfo("Complete", res)
 
-# ── Main ───────────────────────────────────────────────────────────────────────
+# ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser(prog="bobbler", description="iPod .scrobbler.log → Last.fm submission tool")
-    parser.add_argument("-p", "--path", metavar="FILE", help="Path to .scrobbler.log")
-    parser.add_argument("-e", "--edit", action="store_true", help="Open the GUI editor instead of submitting immediately")
-    parser.add_argument("--tz", type=int, default=None, metavar="OFFSET", help="Timezone offset (e.g. 8 = UTC+8)")
-    parser.add_argument("--dry-run", action="store_true", help="Preview what would be submitted, don't send")
-    parser.add_argument("--username", default=None, help="Override saved Last.fm username")
-    parser.add_argument("--password", default=None, help="Override saved Last.fm password")
-    parser.add_argument("--save-creds", action="store_true", help="Save credentials and exit")
-    parser.add_argument("--keep", action="store_true", help="Do not delete the .scrobbler.log file after submitting (default: delete)")
+    parser.add_argument("-p", "--path",       metavar="FILE", help="Path to .scrobbler.log")
+    parser.add_argument("-e", "--edit",       action="store_true", help="Open the GUI editor")
+    parser.add_argument("--tz",               type=int, default=None, metavar="OFFSET", help="Timezone offset (e.g. 8 = UTC+8)")
+    parser.add_argument("--dry-run",          action="store_true", help="Preview without submitting")
+    parser.add_argument("--username",         default=None)
+    parser.add_argument("--password",         default=None)
+    parser.add_argument("--save-creds",       action="store_true", help="Save credentials and exit")
+    parser.add_argument("--keep",             action="store_true", help="Keep log file after submitting")
+    parser.add_argument("--fix",              action="store_true", help="Delete wrongly-submitted scrobbles and resubmit correctly")
+    parser.add_argument("--wrong-tz",         type=int, default=None, metavar="OFFSET", help="The wrong TZ offset that was used when submitting (required with --fix)")
     args = parser.parse_args()
 
     if args.save_creds:
@@ -639,10 +766,10 @@ def main():
     if not CONFIG_PATH.exists() or "lastfm" not in cfg or not cfg["lastfm"].get("username"):
         cfg = prompt_and_save_creds(cfg)
 
-    tz = args.tz if args.tz is not None else int(cfg["lastfm"].get("tz_offset", 0) if "lastfm" in cfg else 0)
-    log = resolve_log(args)
+    tz    = args.tz if args.tz is not None else int(cfg["lastfm"].get("tz_offset", 0) if "lastfm" in cfg else 0)
+    log   = resolve_log(args)
     creds = get_creds(args, cfg)
-    rows = parse_log(log)
+    rows  = parse_log(log)
 
     if args.edit:
         app = ScrobbleApp(rows, creds, tz, log, args.keep)
@@ -660,6 +787,16 @@ def main():
         print_preview(rows, tz)
         return print("Dry run — nothing submitted.")
 
+    if args.fix:
+        if args.wrong_tz is None:
+            print("--fix requires --wrong-tz <offset> (the offset that was wrongly used before).")
+            print("Example: bobbler --fix --wrong-tz 0 --tz 8")
+            return
+        try: sk = lfm_get_session(creds)
+        except Exception as e: return print(f"Auth failed: {e}")
+        do_fix(rows, creds, sk, wrong_tz=args.wrong_tz, correct_tz=tz)
+        return
+
     try:
         if input(f"Submit {len(el)} scrobbles to Last.fm? [y/N] ").strip().lower() != "y": return
     except: return
@@ -673,15 +810,20 @@ def main():
         ok += a; fail += f
         print(f"\r  Submitted {min(i+50, len(el))}/{len(el)}...", end="", flush=True)
     print(f"\n{ok} accepted, {fail} rejected.")
-    
+
     if ok > 0 and not args.keep:
         try:
-            os.remove(log)
-            print(f"Deleted {log.name}.")
-        except OSError as e:
-            print(f"Could not delete {log.name}: {e}")
+            answer = input(f"Delete {log.name} from the iPod? [y/N] ").strip().lower()
+        except: answer = "n"
+        if answer == "y":
+            try:
+                os.remove(log)
+                print(f"Deleted {log.name}.")
+            except OSError as e:
+                print(f"Could not delete {log.name}: {e}")
 
 if __name__ == "__main__":
     main()
+
 def cli():
     main()
