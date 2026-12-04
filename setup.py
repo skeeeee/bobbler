@@ -9,7 +9,7 @@ long_description = readme_file.read_text(encoding="utf-8") if readme_file.exists
 
 setup(
     name="bobbler",
-    version="1.0.1",
+    version="1.1",
     author="skeeeee",
     author_email="skeeeee@users.noreply.github.com",
     description="iPod .scrobbler.log to Last.fm submission tool (refactored)",
