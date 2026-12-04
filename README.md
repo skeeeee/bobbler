@@ -1,3 +1,5 @@
+# Bobbler v1.1
+
 # Bobbler (Refactored)
 
 A cleaner, more maintainable version of bobbler - the iPod .scrobbler.log to Last.fm submission tool.
